@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/nav_cockpit"
+        android:icon="@drawable/ic_nav_arrow"
+        android:title="Cockpit" />
+    <item
+        android:id="@+id/nav_lab"
+        android:icon="@drawable/ic_lab_code"
+        android:title="BLE Lab" />
+</menu>
