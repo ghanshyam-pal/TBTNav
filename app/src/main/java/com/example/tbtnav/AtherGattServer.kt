@@ -114,11 +114,12 @@ class AtherGattServer : Service() {
         elapsedSec: Double = 0.0,
         durationSec: Double = 180.0
     ) {
+        val cleanTitle = sanitizeForSegmentDisplay(title, maxLen = 32).ifEmpty { "MUSIC" }
         val dataObj = JSONObject().apply {
             put("elapsedTime", elapsedSec)
             put("st", " ")
             put("state", if (isPlaying) 1 else 0)
-            put("t", title.take(64))
+            put("t", cleanTitle)
             put("trackTime", durationSec)
         }
         val root = JSONObject().apply {
@@ -400,7 +401,13 @@ class AtherGattServer : Service() {
                 }, 80)
             } else {
                 TelemetryState.lastScooterRx = "[${svcUuid.toString().take(8)}] $ascii ($hex)"
-                handleIncomingScooterCommand(ascii)
+                if (svcUuid == SVC_TBT || svcUuid == SVC_5) {
+                    // Joystick long-press on Rizta writes to SVC_TBT to cancel active navigation
+                    Log.i(TAG, "Scooter joystick long-press received on $svcUuid — ending navigation")
+                    NavMediaListenerService.instance?.stopNavigationFromScooter()
+                } else {
+                    handleIncomingScooterCommand(ascii)
+                }
             }
         }
 
@@ -540,6 +547,32 @@ class AtherGattServer : Service() {
         gattServer = null
         super.onDestroy()
     }
+    fun sanitizeForSegmentDisplay(raw: String, maxLen: Int = 32): String {
+        return raw
+            .replace('.', '-')
+            .uppercase()
+            .replace(Regex("[^A-Z0-9\\- ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(maxLen)
+    }
+
+    fun sendCallPacket(callerName: String, state: Int, isWhatsapp: Boolean = false) {
+        val cleanName = if (state == 0) "" else sanitizeForSegmentDisplay(callerName, maxLen = 24).ifEmpty { "CALL" }
+        val dataObj = JSONObject().apply {
+            put("callerName", cleanName)
+            put("state", state)
+            put("isWhatsapp", isWhatsapp)
+        }
+        val root = JSONObject().apply {
+            put("currentTime", System.currentTimeMillis())
+            put("data", dataObj)
+            put("t", 1)
+        }
+        enqueueNotification(SVC_1, CHAR_A, root.toString())
+    }
+
+
 
     override fun onBind(intent: Intent?): IBinder? = null
 }

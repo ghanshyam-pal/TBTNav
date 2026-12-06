@@ -2,6 +2,7 @@ package com.example.tbtnav
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
@@ -16,6 +17,8 @@ import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlin.math.max
@@ -26,7 +29,9 @@ class NavMediaListenerService : NotificationListenerService() {
     companion object {
         private const val TAG = "TBTNavMedia"
         private const val MAPS_PKG = "com.google.android.apps.maps"
-        private const val DEFAULT_CITY_SPEED_MPS = 7.78 // ~28 km/h urban 2-wheeler baseline
+        private const val WHATSAPP_PKG = "com.whatsapp"
+        private const val WHATSAPP_BIZ_PKG = "com.whatsapp.w4b"
+        private const val DEFAULT_CITY_SPEED_MPS = 7.78 // ~28 km/h
 
         @Volatile
         var isConnectedListener: Boolean = false
@@ -41,7 +46,13 @@ class NavMediaListenerService : NotificationListenerService() {
     private var mediaSessionManager: MediaSessionManager? = null
     private var activeControllers = listOf<MediaController>()
 
-    // Trip Odometer & Adaptive Speed Tracker
+    // Call state tracking (t=1)
+    private var telephonyManager: TelephonyManager? = null
+    private var lastCallState = TelephonyManager.CALL_STATE_IDLE
+    private var activeCallerName = ""
+    private var activeCallIsWhatsapp = false
+
+    // Trip Odometer & Speed Tracker
     private var locationManager: LocationManager? = null
     private var trackingGps = false
     private var lastFix: Location? = null
@@ -54,23 +65,56 @@ class NavMediaListenerService : NotificationListenerService() {
     private var activeNavOverrideBanner: String? = null
     private var lastParsedMaps: ParsedMapsNav? = null
 
+    @Suppress("DEPRECATION")
+    private val phoneStateListener = object : PhoneStateListener() {
+        @Deprecated("Deprecated in Java")
+        override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+            if (state == lastCallState) return
+            lastCallState = state
+
+            val server = AtherGattServer.instance ?: return
+            when (state) {
+                TelephonyManager.CALL_STATE_RINGING -> {
+                    val caller = activeCallerName.ifEmpty { phoneNumber.orEmpty().ifEmpty { "INCOMING" } }
+                    activeCallerName = caller
+                    activeCallIsWhatsapp = false
+                    if (server.isScooterConnected()) {
+                        server.sendCallPacket(callerName = caller, state = 1, isWhatsapp = false)
+                    }
+                }
+                TelephonyManager.CALL_STATE_OFFHOOK -> {
+                    val caller = activeCallerName.ifEmpty { phoneNumber.orEmpty().ifEmpty { "ON CALL" } }
+                    if (server.isScooterConnected()) {
+                        server.sendCallPacket(callerName = caller, state = 2, isWhatsapp = activeCallIsWhatsapp)
+                    }
+                }
+                TelephonyManager.CALL_STATE_IDLE -> {
+                    activeCallerName = ""
+                    activeCallIsWhatsapp = false
+                    if (server.isScooterConnected()) {
+                        server.sendCallPacket(callerName = "", state = 0, isWhatsapp = false)
+                    }
+                    // Restore music/nav banner after call ends
+                    syncClusterMusicBanner(force = true)
+                }
+            }
+        }
+    }
+
     private val gpsListener = LocationListener { loc ->
         val prev = lastFix
         if (prev != null && loc.accuracy <= 35f) {
             val stepMeters = prev.distanceTo(loc).toDouble()
-            // Filter GPS jitter while parked (< 2.5m jump) and absurd teleports (> 250m)
             if (stepMeters in 2.5..250.0) {
                 traveledMetersTotal += stepMeters
                 TelemetryState.navTraveledMeters = traveledMetersTotal.roundToInt()
             }
         }
         if (loc.hasSpeed() && loc.speed in 2.0f..35.0f) {
-            // Smooth exponential moving average of riding speed
             rollingSpeedMps = 0.8 * rollingSpeedMps + 0.2 * loc.speed.toDouble()
         }
         lastFix = loc
 
-        // If user selected Traveled Distance mode, push live odometer updates as they ride
         if (TelemetryState.navActive && AppPrefs.isTraveledDistanceEnabled(this)) {
             lastParsedMaps?.let { pushNavToScooter(it) }
         }
@@ -97,6 +141,7 @@ class NavMediaListenerService : NotificationListenerService() {
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         Log.i(TAG, "NotificationListenerService connected")
 
+        setupCallTracking()
         setupMediaSessionTracking()
         scanExistingNotifications()
     }
@@ -104,9 +149,31 @@ class NavMediaListenerService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         isConnectedListener = false
         instance = null
+        teardownCallTracking()
         stopTripLocationTracking()
         teardownMediaSessionTracking()
         super.onListenerDisconnected()
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private fun setupCallTracking() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        try {
+            telephonyManager = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            telephonyManager?.listen(phoneStateListener, PhoneStateListener.LISTEN_CALL_STATE)
+        } catch (e: Exception) {
+            Log.w(TAG, "PhoneStateListener error: ${e.message}")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun teardownCallTracking() {
+        try {
+            telephonyManager?.listen(phoneStateListener, PhoneStateListener.LISTEN_NONE)
+        } catch (_: Exception) {}
     }
 
     @SuppressLint("MissingPermission")
@@ -129,9 +196,8 @@ class NavMediaListenerService : NotificationListenerService() {
             }
             lm.requestLocationUpdates(provider, 2000L, 5f, gpsListener, Looper.getMainLooper())
             trackingGps = true
-            Log.i(TAG, "Started trip GPS odometer via provider=$provider")
         } catch (e: Exception) {
-            Log.w(TAG, "Could not start GPS tracking: ${e.message}")
+            Log.w(TAG, "GPS tracking error: ${e.message}")
         }
     }
 
@@ -198,11 +264,8 @@ class NavMediaListenerService : NotificationListenerService() {
         val posMs = pb?.position ?: 0L
         val playing = pb?.state == PlaybackState.STATE_PLAYING
 
-        TelemetryState.currentSongTitle = if (title.isNotEmpty()) {
-            if (artist.isNotEmpty()) "$title - $artist" else title
-        } else {
-            "Unknown Track"
-        }
+        // Keep song title clean for the 11-char segment display (title only, no noisy separators)
+        TelemetryState.currentSongTitle = title.ifEmpty { "MUSIC" }
         TelemetryState.currentSongArtist = artist
         TelemetryState.isMusicPlaying = playing
         TelemetryState.elapsedSec = (posMs.coerceAtLeast(0L)) / 1000.0
@@ -222,14 +285,62 @@ class NavMediaListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn?.packageName == MAPS_PKG) {
-            handleMapsNotification(sbn)
+        if (sbn == null) return
+        when (sbn.packageName) {
+            MAPS_PKG -> handleMapsNotification(sbn)
+            WHATSAPP_PKG, WHATSAPP_BIZ_PKG -> handlePossibleWhatsappCall(sbn, removed = false)
+            else -> {
+                // Capture contact display name from Android Dialer incoming call notification
+                if (sbn.notification.category == Notification.CATEGORY_CALL) {
+                    val caller = sbn.notification.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                    if (caller.isNotEmpty()) {
+                        activeCallerName = caller
+                        if (lastCallState == TelephonyManager.CALL_STATE_RINGING) {
+                            AtherGattServer.instance?.sendCallPacket(caller, state = 1, isWhatsapp = false)
+                        }
+                    }
+                }
+            }
         }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        if (sbn?.packageName == MAPS_PKG) {
-            stopNavigationOnScooter()
+        if (sbn == null) return
+        when (sbn.packageName) {
+            MAPS_PKG -> stopNavigationOnScooter()
+            WHATSAPP_PKG, WHATSAPP_BIZ_PKG -> handlePossibleWhatsappCall(sbn, removed = true)
+        }
+    }
+
+    private fun handlePossibleWhatsappCall(sbn: StatusBarNotification, removed: Boolean) {
+        val notif = sbn.notification
+        val isCall = notif.category == Notification.CATEGORY_CALL ||
+                (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        if (!isCall) return
+
+        val extras = notif.extras ?: return
+        val caller = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.lowercase().orEmpty()
+
+        val looksLikeWaCall = body.contains("voice call") || body.contains("video call") ||
+                body.contains("ringing") || body.contains("ongoing") || activeCallIsWhatsapp
+        if (!looksLikeWaCall) return
+
+        val server = AtherGattServer.instance ?: return
+        if (removed) {
+            activeCallIsWhatsapp = false
+            activeCallerName = ""
+            if (server.isScooterConnected()) {
+                server.sendCallPacket("", state = 0, isWhatsapp = true)
+            }
+            syncClusterMusicBanner(force = true)
+        } else {
+            activeCallIsWhatsapp = true
+            activeCallerName = caller.ifEmpty { "WHATSAPP" }
+            val callState = if (body.contains("incoming") || body.contains("ringing")) 1 else 2
+            if (server.isScooterConnected()) {
+                server.sendCallPacket(activeCallerName, state = callState, isWhatsapp = true)
+            }
         }
     }
 
@@ -255,10 +366,6 @@ class NavMediaListenerService : NotificationListenerService() {
     private fun pushNavToScooter(parsed: ParsedMapsNav) {
         val useTraveled = AppPrefs.isTraveledDistanceEnabled(this)
 
-        // Compute eta_d (meters):
-        // - Mode A (Traveled Distance ON): Live GPS meters traveled since route started
-        // - Mode B (Smart Remaining Distance): Exact Google Maps remaining distance if available,
-        //   otherwise (etaMinutes * 60 * rollingSpeedMps) bounded >= turn distance!
         val computedEtaMeters: Int = if (useTraveled) {
             TelemetryState.navTraveledMeters
         } else {
@@ -300,20 +407,52 @@ class NavMediaListenerService : NotificationListenerService() {
         }
     }
 
+    /**
+     * Formats extra Maps info strictly for the 11-character alphanumeric segment LCD:
+     * - Only A-Z, 0-9, spaces, and '-' (used as decimal point: 12.2 km -> 12-2KM)
+     * - No extra whitespace or special characters
+     * - Fits within 11 chars so roundabout exits & distances never scroll off-screen
+     */
     private fun buildNavMusicBannerOverride(parsed: ParsedMapsNav): String? {
         if (!AppPrefs.isExtraInfoInMusicEnabled(this)) return null
 
+        val distCompact = formatSegmentDistance(parsed.distanceMeters) // e.g., "150M" or "1-2KM"
+        val cleanRoad = cleanAlphanumeric(parsed.roadName)
+
+        // Priority 1: Roundabout Exit -> e.g. "EXIT 2 150M" (11 chars exact!)
         if (parsed.roundaboutExit > 0 || parsed.iconId in 12..14) {
-            val exitLabel = if (parsed.roundaboutExit > 0) "EXIT ${parsed.roundaboutExit}" else "ROUNDABOUT"
-            val road = if (parsed.roadName.isNotEmpty()) " - ${parsed.roadName}" else ""
-            return "$exitLabel (${parsed.distanceMeters}m)$road"
+            val exitTag = if (parsed.roundaboutExit > 0) "EXIT ${parsed.roundaboutExit}" else "RNDABOUT"
+            return "$exitTag $distCompact".trim().take(11)
         }
 
-        if (parsed.distanceMeters in 1..300 && parsed.roadName.isNotBlank()) {
-            return "${parsed.distanceMeters}m: ${parsed.roadName}"
+        // Priority 2: Upcoming street hint within 300m -> e.g. "150M MG RD" (<= 11 chars!)
+        if (parsed.distanceMeters in 1..300 && cleanRoad.isNotEmpty()) {
+            val combined = "$distCompact $cleanRoad".trim()
+            return combined.take(11).trim()
         }
 
         return null
+    }
+
+    private fun formatSegmentDistance(meters: Int): String {
+        if (meters <= 0) return ""
+        return if (meters >= 1000) {
+            val tenths = ((meters / 100.0).roundToInt())
+            val whole = tenths / 10
+            val dec = tenths % 10
+            if (dec == 0) "${whole}KM" else "${whole}-${dec}KM"
+        } else {
+            "${meters}M"
+        }
+    }
+
+    private fun cleanAlphanumeric(input: String): String {
+        return input
+            .replace('.', '-')
+            .uppercase()
+            .replace(Regex("[^A-Z0-9\\- ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     fun syncClusterMusicBanner(force: Boolean = false) {
@@ -336,7 +475,7 @@ class NavMediaListenerService : NotificationListenerService() {
             total = 100.0
             TelemetryState.clusterBannerMode = "NAV EXTRA"
         } else if (mediaEnabled && TelemetryState.currentSongTitle != "No media playing") {
-            bannerTitle = TelemetryState.currentSongTitle
+            bannerTitle = cleanAlphanumeric(TelemetryState.currentSongTitle).ifEmpty { "MUSIC" }
             isPlayingFlag = if (TelemetryState.isMusicPlaying) 1 else 0
             elapsed = TelemetryState.elapsedSec
             total = TelemetryState.durationSec.coerceAtLeast(1.0)
@@ -358,6 +497,10 @@ class NavMediaListenerService : NotificationListenerService() {
             elapsedSec = elapsed,
             durationSec = total
         )
+    }
+
+    fun stopNavigationFromScooter() {
+        handler.post { stopNavigationOnScooter() }
     }
 
     private fun stopNavigationOnScooter() {
